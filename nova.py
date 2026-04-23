@@ -190,12 +190,91 @@ WEBHOOK_SECRET      = os.getenv("NOVA_WEBHOOK_SECRET", "nova-secret")
 GEMINI_KEY          = os.getenv("GEMINI_API_KEY", "")
 GEMINI_MODEL        = os.getenv("NOVA_GEMINI_MODEL", "gemini-2.5-flash-preview-04-17")
 
-llm       = ChatOllama(model=MODEL,      temperature=0.7, num_ctx=CTX_WINDOW,              format="json")
-_fast_llm = ChatOllama(model=FAST_MODEL, temperature=0.3, num_ctx=min(CTX_WINDOW, 16384),   format="json")
-_plan_llm = ChatOllama(model=PLAN_MODEL, temperature=0.4, num_ctx=min(CTX_WINDOW, 32768), format="json")  # capped at 32k — planning rarely needs full 64k; saves ~2.5 GB KV during planning call
-_spec_llm = ChatOllama(model=SPEC_MODEL, temperature=0.5, num_ctx=CTX_WINDOW,              format="json")  # full window — specialist handles complex code/proposals
-_free_spec_llm = ChatOllama(model=SPEC_MODEL, temperature=0.5, num_ctx=CTX_WINDOW)  # no JSON constraint — used for free-text: proposals, messages, anticipation
-# _spec_llm = qwen2.5:14b — specialist sub-agent for proposals, code, analysis, heavy content generation.
+# ====================== CHIMERA LLM ROUTING ======================
+# Set NOVA_USE_DEEPSEEK=1 + DEEPSEEK_API_KEY in .env to flip the main loop to
+# DeepSeek V3 (cheap, fast, top-tier tool calling). DeepSeek R1 is exposed
+# separately as the "deliberation" model — used only for hard strategic calls
+# via the DELIBERATE tool, NOT for the per-step loop (R1's thinking-token
+# overhead would burn through any budget). Local qwen2.5 stays as fallback.
+DEEPSEEK_API_KEY     = os.getenv("DEEPSEEK_API_KEY", "")
+DEEPSEEK_BASE_URL    = os.getenv("DEEPSEEK_BASE_URL", "https://api.deepseek.com/v1")
+DEEPSEEK_CHAT_MODEL  = os.getenv("NOVA_DEEPSEEK_CHAT_MODEL", "deepseek-chat")        # V3 — main loop, fast tool-calling
+DEEPSEEK_REASONER    = os.getenv("NOVA_DEEPSEEK_REASONER", "deepseek-reasoner")      # R1 — deliberation only
+USE_DEEPSEEK         = os.getenv("NOVA_USE_DEEPSEEK", "0") == "1" and bool(DEEPSEEK_API_KEY)
+
+# DeepSeek pricing (cache miss, USD per 1M tokens — update if tariffs change)
+DEEPSEEK_CHAT_COST_IN     = float(os.getenv("NOVA_DEEPSEEK_CHAT_COST_IN",     "0.27"))
+DEEPSEEK_CHAT_COST_OUT    = float(os.getenv("NOVA_DEEPSEEK_CHAT_COST_OUT",    "1.10"))
+DEEPSEEK_REASONER_COST_IN  = float(os.getenv("NOVA_DEEPSEEK_REASONER_COST_IN",  "0.55"))
+DEEPSEEK_REASONER_COST_OUT = float(os.getenv("NOVA_DEEPSEEK_REASONER_COST_OUT", "2.19"))
+
+
+def _make_llm(*, role: str, temperature: float, num_ctx: int, json_format: bool = True):
+    """LLM factory — returns DeepSeek V3 client when NOVA_USE_DEEPSEEK=1, else local Ollama.
+
+    role: "main" | "fast" | "plan" | "spec" | "spec_free" — used only for logging.
+    Falls back to Ollama if DeepSeek client construction fails.
+    """
+    if USE_DEEPSEEK:
+        try:
+            from langchain_openai import ChatOpenAI
+            kwargs = dict(
+                model=DEEPSEEK_CHAT_MODEL,
+                api_key=DEEPSEEK_API_KEY,
+                base_url=DEEPSEEK_BASE_URL,
+                temperature=temperature,
+                max_tokens=4096,
+                timeout=180,
+            )
+            if json_format:
+                kwargs["model_kwargs"] = {"response_format": {"type": "json_object"}}
+            return ChatOpenAI(**kwargs)
+        except Exception as e:
+            print(f"[LLM-FACTORY] DeepSeek init failed for role={role} ({e}); falling back to Ollama.", flush=True)
+    # Local fallback (or USE_DEEPSEEK off)
+    model_for_role = {
+        "main": MODEL, "fast": FAST_MODEL, "plan": PLAN_MODEL,
+        "spec": SPEC_MODEL, "spec_free": SPEC_MODEL,
+    }.get(role, MODEL)
+    if json_format:
+        return ChatOllama(model=model_for_role, temperature=temperature, num_ctx=num_ctx, format="json")
+    return ChatOllama(model=model_for_role, temperature=temperature, num_ctx=num_ctx)
+
+
+llm       = _make_llm(role="main", temperature=0.7, num_ctx=CTX_WINDOW)
+_fast_llm = _make_llm(role="fast", temperature=0.3, num_ctx=min(CTX_WINDOW, 16384))
+_plan_llm = _make_llm(role="plan", temperature=0.4, num_ctx=min(CTX_WINDOW, 32768))
+_spec_llm = _make_llm(role="spec", temperature=0.5, num_ctx=CTX_WINDOW)
+_free_spec_llm = _make_llm(role="spec_free", temperature=0.5, num_ctx=CTX_WINDOW, json_format=False)
+
+# DeepSeek R1 — deliberation engine. Lazily instantiated on first use to avoid
+# constructing it when not needed. Exposed via the DELIBERATE tool only.
+_reasoner_llm = None
+def _get_reasoner_llm():
+    """Return a DeepSeek R1 client for the DELIBERATE tool. None if unavailable."""
+    global _reasoner_llm
+    if _reasoner_llm is not None:
+        return _reasoner_llm
+    if not (USE_DEEPSEEK and DEEPSEEK_API_KEY):
+        return None
+    try:
+        from langchain_openai import ChatOpenAI
+        _reasoner_llm = ChatOpenAI(
+            model=DEEPSEEK_REASONER,
+            api_key=DEEPSEEK_API_KEY,
+            base_url=DEEPSEEK_BASE_URL,
+            temperature=0.3,
+            max_tokens=8192,
+            timeout=300,
+        )
+        return _reasoner_llm
+    except Exception as e:
+        print(f"[LLM-FACTORY] DeepSeek R1 reasoner init failed: {e}", flush=True)
+        return None
+
+
+print(f"[LLM-FACTORY] Main loop: {'DeepSeek V3 (' + DEEPSEEK_CHAT_MODEL + ')' if USE_DEEPSEEK else 'Local Ollama (' + MODEL + ')'}", flush=True)
+# _spec_llm = qwen2.5:14b locally / DeepSeek V3 in cloud — specialist sub-agent for proposals, code, analysis.
 
 
 async def _ask_llm_async(prompt: str, max_tokens: int = 512) -> str:
@@ -826,6 +905,12 @@ def _survival_tier(income_gbp: float, cost_usd: float, cycles: int) -> str:
 
 def _cycle_cost_usd(tokens_in: int, tokens_out: int, gpt_calls: int) -> float:
     """Compute notional cycle cost from token counts."""
+    # When the main loop is on DeepSeek V3, use DeepSeek pricing for the bulk
+    # of the tokens (loop calls). This makes Nova's reported cost realistic.
+    if USE_DEEPSEEK:
+        ds_cost = (tokens_in / 1_000_000 * DEEPSEEK_CHAT_COST_IN +
+                   tokens_out / 1_000_000 * DEEPSEEK_CHAT_COST_OUT)
+        return round(ds_cost, 6)
     local_cost = (tokens_in / 1_000_000 * OLLAMA_COST_PER_1M_IN +
                   tokens_out / 1_000_000 * OLLAMA_COST_PER_1M_OUT)
     # GPT calls already counted in tokens_in/out, apply GPT pricing for those
@@ -22849,6 +22934,8 @@ _TOOL_COMMAND_MAP: dict[str, str] = {
     # Aliases for hallucinated tool names (Nova invents these from training data)
     "STRATEGIZE": "think", "FORMULATE_HYPOTHESIS": "hypothesize",
     "GOAL_UPDATE": "set_goal", "GOAL_SET": "set_goal",
+    # Chimera deliberation engine (DeepSeek R1) — for hard strategic calls only
+    "DELIBERATE": "deliberate", "REASON": "deliberate", "R1": "deliberate",
     "OSINT": "osint", "API_CALL": "api_call",
     "SEARCH_AND_READ": "search_and_read", "REMEMBER": "remember", "FORGET": "forget",
     "WAIT": "wait", "SCHEDULE": "schedule", "JINA_READ": "jina_read",
@@ -26639,6 +26726,42 @@ async def execute_action(tool: str, arg: str) -> str:
             return tool_web3_call(arg)
         elif tool == "think":
             return "(thought noted)"
+        elif tool == "deliberate":
+            # Chimera deliberation engine — DeepSeek R1.
+            # Use ONLY when stuck on a hard strategic call. R1 is expensive (thinking
+            # tokens). Returns the reasoning + final recommendation as a single
+            # text block. Falls back to local main LLM if R1 unavailable.
+            _r = _get_reasoner_llm()
+            _q = arg.strip()
+            if not _q:
+                return ("[DELIBERATE FAILED: no question provided.\n"
+                        "Format: DELIBERATE <a specific strategic question or dilemma>\n"
+                        "Use this only when you genuinely need deep reasoning. It is expensive.]")
+            if _r is None:
+                # Graceful degrade: route to main LLM with a 'think hard' prefix
+                _fallback_prompt = (
+                    "You are Nova's deliberation engine. Reason carefully step by step before answering.\n"
+                    f"Question: {_q}\n\n"
+                    "Output: a numbered list of considerations, then a single bold RECOMMENDATION line."
+                )
+                try:
+                    _resp = await asyncio.wait_for(
+                        _free_spec_llm.ainvoke([HumanMessage(content=_fallback_prompt)]),
+                        timeout=180,
+                    )
+                    _txt = _resp.content if hasattr(_resp, "content") else str(_resp)
+                    return f"[DELIBERATE (fallback to local — R1 unavailable):]\n{_txt.strip()[:4000]}"
+                except Exception as _e:
+                    return f"[DELIBERATE FAILED: {_e}]"
+            try:
+                _resp = await asyncio.wait_for(
+                    _r.ainvoke([HumanMessage(content=_q)]),
+                    timeout=300,
+                )
+                _txt = _resp.content if hasattr(_resp, "content") else str(_resp)
+                return f"[DELIBERATE (DeepSeek R1):]\n{_txt.strip()[:6000]}"
+            except Exception as _e:
+                return f"[DELIBERATE FAILED: {_e}. Try a different approach or simpler tool.]"
         elif tool == "done":
             return "__DONE__"
         return f"[unknown tool: {tool}]"
