@@ -1805,11 +1805,13 @@ _cycle_deep_research_count: int = 0        # number of DEEP_RESEARCH calls this 
 _CYCLE_DEEP_RESEARCH_MAX = 2              # max DEEP_RESEARCH calls per cycle
 _cycle_market_pulse_count: int = 0         # number of MARKET_PULSE calls this cycle
 _CYCLE_MARKET_PULSE_MAX = 1               # call once per cycle — results don't change in 15 mins
+_cycle_tool_calls: dict[str, int] = {}    # "tool::arg" -> count this cycle (dedup exploration spam)
 
 def _cycle_reset_url_guards():
     """Call at the start of each cycle to clear per-cycle URL state."""
     global _cycle_url_seen, _cycle_domain_blocked, _cycle_saves, _cycle_scan_keywords
     global _cycle_reddit_browse_count, _cycle_deep_research_count, _cycle_market_pulse_count
+    global _cycle_tool_calls
     _cycle_url_seen = {}
     _cycle_domain_blocked = set()
     _cycle_saves = 0
@@ -1817,6 +1819,7 @@ def _cycle_reset_url_guards():
     _cycle_reddit_browse_count = 0
     _cycle_deep_research_count = 0
     _cycle_market_pulse_count = 0
+    _cycle_tool_calls = {}
 
 def _cycle_check_scan(keywords: str) -> str | None:
     """Check for duplicate/overlapping scans (hard block). Returns self-awareness suffix for count nudge.
@@ -22843,6 +22846,9 @@ _TOOL_COMMAND_MAP: dict[str, str] = {
     "VIDEO_CLIP": "video_clip", "FILE_INPUT": "file_input",
     "MISSION_CREATE": "mission_create", "MISSION_COMPLETE": "mission_complete", "MISSION_REVIEW": "mission_review",
     "OPPORTUNITY": "opportunity", "OPP": "opportunity",
+    # Aliases for hallucinated tool names (Nova invents these from training data)
+    "STRATEGIZE": "think", "FORMULATE_HYPOTHESIS": "hypothesize",
+    "GOAL_UPDATE": "set_goal", "GOAL_SET": "set_goal",
     "OSINT": "osint", "API_CALL": "api_call",
     "SEARCH_AND_READ": "search_and_read", "REMEMBER": "remember", "FORGET": "forget",
     "WAIT": "wait", "SCHEDULE": "schedule", "JINA_READ": "jina_read",
@@ -23260,6 +23266,19 @@ _TOOL_COMMAND_MAP: dict[str, str] = {
 
 def parse_action(text: str) -> tuple[str, str, str]:
     """Parse tool command from Nova's JSON output. Returns (thought, tool, arg)."""
+    # Helper: handle multi-word tool names like 'OPPORTUNITY SET' or 'MISSION_CREATE 2'.
+    # If the JSON tool field has a space, try the first word as the tool and prepend
+    # the rest to the arg. This rescues common LLM patterns like 'OPPORTUNITY SET ...'.
+    def _resolve_multi_word_tool(tool_raw_in: str, arg_in: str) -> tuple[str, str] | None:
+        if " " not in tool_raw_in:
+            return None
+        parts = tool_raw_in.split(None, 1)
+        first = parts[0].upper()
+        rest = parts[1] if len(parts) > 1 else ""
+        if first in _TOOL_COMMAND_MAP:
+            new_arg = (rest + (" " + arg_in if arg_in else "")).strip()
+            return _TOOL_COMMAND_MAP[first], new_arg
+        return None
     # --- Primary: JSON parse ---
     try:
         raw = text.strip()
@@ -23272,6 +23291,10 @@ def parse_action(text: str) -> tuple[str, str, str]:
             thought = str(data.get("thought", "")).strip()
             if tool_raw in _TOOL_COMMAND_MAP:
                 return thought, _TOOL_COMMAND_MAP[tool_raw], arg
+            # Multi-word fallback: 'OPPORTUNITY SET ...' -> tool=opportunity, arg='SET ...'
+            _mw = _resolve_multi_word_tool(tool_raw, arg)
+            if _mw is not None:
+                return thought, _mw[0], _mw[1]
             # Unknown tool name in JSON — fall through to repair / text parse
     except (json.JSONDecodeError, ValueError):
         pass
@@ -25553,6 +25576,41 @@ async def tool_seo_publish(args: str) -> str:
 
 async def execute_action(tool: str, arg: str) -> str:
     try:
+        # ── HARD-BLOCK CLOUDFLARE PLATFORMS AT URL LEVEL ─────────────────────
+        # Nova's training data hardwires Upwork/Fiverr/LinkedIn/Freelancer as
+        # "where freelance jobs are." All four are protected by Cloudflare and
+        # cannot be browsed/scraped. Block at URL level on every page-opening
+        # tool so Nova cannot waste cycles attempting these.
+        _CF_BLOCKED_DOMAINS = ("upwork.com", "fiverr.com", "linkedin.com",
+                               "freelancer.com", "peopleperhour.com")
+        _url_opening_tools = ("browse", "brows_open", "shadow_open", "crawl",
+                              "jina_read", "scrape", "browse_ai", "wayback",
+                              "custom_browse_web_content", "custom_shadow_get_text")
+        if tool in _url_opening_tools:
+            _aurl = arg.strip().lower()
+            for _dom in _CF_BLOCKED_DOMAINS:
+                if _dom in _aurl:
+                    return (
+                        f"[BLOCKED: {_dom} is Cloudflare-protected and cannot be accessed.\n"
+                        f"  Nova has NO real account on {_dom} and cannot create one.\n"
+                        f"  This URL is a permanent dead-end. STOP attempting it.\n"
+                        f"  Do something completely different \u2014 not a different freelance platform.\n"
+                        f"  If your plan requires job leads, use FREELANCE_SCAN (scrapes r/forhire + PeoplePerHour public)\n"
+                        f"  or pivot the entire opportunity to something that does not need these platforms.]"
+                    )
+        # ── SAME-CYCLE EXPLORATION DEDUP ─────────────────────────────────────
+        # If Nova called the same exploration tool with the same arg already
+        # this cycle, the result is identical. Block to force a different move.
+        if tool in EXPLORATION_TOOLS or tool in ("think", "search"):
+            _key = f"{tool}::{arg.strip().lower()[:200]}"
+            _ct = _cycle_tool_calls.get(_key, 0)
+            if _ct >= 1 and tool != "think":  # think can repeat (it's free reasoning)
+                return (
+                    f"[CYCLE GUARD: '{tool.upper()} {arg[:60]}' was already called this cycle "
+                    f"and returned a result. Calling it again returns the same data and wastes an action.\n"
+                    f"  Take a DIFFERENT action: execute on what you already learned, or commit to an OPPORTUNITY SET.]"
+                )
+            _cycle_tool_calls[_key] = _ct + 1
         # ── ACTIVE-OPPORTUNITY GUARD ─────────────────────────────────────────
         # When Nova has committed to an opportunity, block exploration tools.
         # Forces execution of the next plan step instead of looping on
