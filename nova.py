@@ -15667,6 +15667,22 @@ async def tool_shell(cmd: str) -> str:
     if not cmd:
         return "[ERROR: SHELL <command>]"
 
+    # Fast intercept: commands that block forever on interactive prompts
+    _interactive_blocks = [
+        ("vercel login", (
+            "[SHELL BLOCKED: 'vercel login' requires interactive browser auth — it will hang forever.\n"
+            "  Fix: Ask King to add VERCEL_TOKEN to .env\n"
+            "  King: https://vercel.com/account/tokens → New Token → add VERCEL_TOKEN=<token> to .env\n"
+            "  Then use DEPLOY <path> directly — it auto-uses the token."
+        )),
+        ("railway login", "[SHELL BLOCKED: 'railway login' requires interactive auth. Add RAILWAY_TOKEN to .env instead."),
+        ("flyctl auth login", "[SHELL BLOCKED: 'flyctl auth login' requires interactive browser auth. Add FLY_API_TOKEN to .env instead."),
+    ]
+    cmd_lower_check = cmd.lower()
+    for _pat, _msg in _interactive_blocks:
+        if _pat in cmd_lower_check:
+            return _msg
+
     # Safety block: destructive system-level patterns
     _blocked = [
         "rm -rf /", "del /f /s /q c:", "format c:", ":(){ :|:& };:",
@@ -25332,13 +25348,30 @@ async def tool_deploy(args: str) -> str:
     # --- Try Vercel ---
     rc, out = _run_cmd(["vercel", "--version"])
     if rc == 0:
-        rc2, out2 = _run_cmd(["vercel", "deploy", "--yes", "--prod", "--name", project_name], timeout=180)
+        # Build deploy command — always non-interactive
+        _vcmd = ["vercel", "deploy", "--yes", "--prod", "--name", project_name]
+        # Inject token from env so auth never prompts (VERCEL_TOKEN env var is Vercel's own mechanism)
+        _vercel_token = os.getenv("VERCEL_TOKEN", "")
+        _venv = {**os.environ}
+        if _vercel_token:
+            _vcmd += ["--token", _vercel_token]
+            _venv["VERCEL_TOKEN"] = _vercel_token
+        rc2, out2 = _run_cmd(_vcmd, timeout=180)
         url_match = _re.search(r'https://[^\s]+\.vercel\.app', out2)
         if url_match:
             live_url = url_match.group(0)
             return f"[OK] Deployed to Vercel: {live_url}\nProject: {project_name}\nAdd STRIPE_LINK or GUMROAD_CREATE to monetise."
         if rc2 == 0:
             return f"[OK] Vercel deploy succeeded.\n{out2[:400]}"
+        # Detect auth failure explicitly — guide Nova to use token, not login
+        if "not authenticated" in out2.lower() or "not logged in" in out2.lower() or "vercel login" in out2.lower():
+            return (
+                "[DEPLOY FAILED] Vercel is not authenticated.\n"
+                "  Do NOT run 'vercel login' — it requires interactive browser auth.\n"
+                "  Fix: Ask King to add VERCEL_TOKEN to .env\n"
+                "  King: go to https://vercel.com/account/tokens → New Token → paste as VERCEL_TOKEN= in .env\n"
+                "  Then restart Nova and DEPLOY will work automatically."
+            )
         return f"[DEPLOY FAILED on Vercel] {out2[:600]}"
 
     # --- Try Railway ---
@@ -25366,11 +25399,12 @@ async def tool_deploy(args: str) -> str:
     # --- No CLI available ---
     return (
         "[DEPLOY: No deployment CLI found.]\n"
-        "Install one (pick the easiest for your stack):\n"
-        "  Vercel (best for static/Next.js/Python):  SHELL npm install -g vercel ; vercel login\n"
-        "  Railway (best for any Docker/Node/Python): SHELL npm install -g @railway/cli ; railway login\n"
-        "  Fly.io (best for Docker):                 SHELL winget install flyctl ; flyctl auth login\n"
-        "After install, run DEPLOY again.\n"
+        "Vercel CLI is the easiest. Install it with:\n"
+        "  SHELL npm install -g vercel\n"
+        "IMPORTANT: Do NOT run 'vercel login' — it blocks on a browser prompt.\n"
+        "Instead, ask King to add VERCEL_TOKEN to .env:\n"
+        "  King: go to https://vercel.com/account/tokens → New Token → add VERCEL_TOKEN=<token> to .env\n"
+        "Once VERCEL_TOKEN is in .env, DEPLOY will authenticate automatically.\n"
         "Alternative: use GITHUB_PUSH to push to a GitHub repo, then connect it to Vercel/Netlify "
         "via their web UI once — all future GITHUB_PUSH calls will auto-deploy."
     )
