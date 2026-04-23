@@ -1,4 +1,4 @@
-{
+﻿{
   "missions": [
     {
       "id": "first-500-month",
@@ -8,30 +8,6 @@
       "description": "Generate the first 500/month in real revenue by any means available. This is the only mission until it is achieved.",
       "self_assigned": false,
       "created": "2026-04-23T00:00:00.000000+00:00",
-      "findings": [],
-      "notes": []
-    },
-    {
-      "id": "p1",
-      "priority": 2,
-      "name": "P1",
-      "status": "active",
-      "description": "Develop a service to help businesses integrate new payment methods (Pix, UPI, BLIK) using Stripe's API. Research target markets, create a landing page, and generate initial leads.",
-      "success_metric": null,
-      "self_assigned": true,
-      "created": "2026-04-23T13:46:17.567401+00:00",
-      "findings": [],
-      "notes": []
-    },
-    {
-      "id": "mission",
-      "priority": 2,
-      "name": "mission",
-      "status": "active",
-      "description": "Build a specialized service to help small and medium-sized businesses integrate new payment methods like Pix, UPI, and BLIK using Stripe. Target regions: UK, Europe, Canada, Australia, Singapore, and Switzerland.",
-      "success_metric": null,
-      "self_assigned": true,
-      "created": "2026-04-23T14:13:21.996351+00:00",
       "findings": [],
       "notes": []
     }
