@@ -3259,7 +3259,28 @@ def tool_env_status(args: str = "") -> str:
 
 # ====================== CREDENTIALS VAULT ======================
 
+# Passwords that Nova hallucinates — never allow these to be saved
+_PLACEHOLDER_PASSWORDS = frozenset({
+    "nova1234!", "password123", "securepassword123", "freelancer123!",
+    "novafreelancer", "password", "123456", "admin", "test",
+})
+# Platform that use Cloudflare / require real accounts created by King
+_CF_BLOCKED_SERVICES = frozenset({"upwork", "freelancer", "fiverr", "linkedin", "linkedin.com", "peopleperhour"})
+
 def tool_vault_save(service: str, username: str, password: str) -> str:
+    # Block saving hallucinated/placeholder credentials
+    if password.lower() in _PLACEHOLDER_PASSWORDS:
+        return (
+            f"[VAULT BLOCKED: Password '{password}' looks like a hallucinated placeholder.\n"
+            "  Do NOT save credentials Nova invented. Only save credentials King has explicitly confirmed exist.\n"
+            "  If you need a real account, ask King via TELEGRAM or EMAIL_SEND.]"
+        )
+    if service.lower() in _CF_BLOCKED_SERVICES:
+        return (
+            f"[VAULT BLOCKED: {service} uses Cloudflare / requires King-created accounts.\n"
+            "  Nova cannot create or log into these platforms autonomously.\n"
+            "  Use FREELANCE_SCAN to scrape jobs without login, or ask King via TELEGRAM.]"
+        )
     vault = load_json(VAULT_FILE, {"credentials": []})
     # Update existing or add new
     for cred in vault["credentials"]:
@@ -3294,6 +3315,14 @@ def tool_vault_get(service: str) -> str:
     vault = load_json(VAULT_FILE, {"credentials": []})
     matches = [c for c in vault.get("credentials", []) if service.lower() in c["service"].lower()]
     if not matches:
+        # Specific guidance for Cloudflare-blocked services
+        if service.lower() in _CF_BLOCKED_SERVICES:
+            return (
+                f"[VAULT EMPTY: No credentials for '{service}'.\n"
+                f"  {service} is protected by Cloudflare — Nova cannot log in autonomously.\n"
+                "  Do NOT attempt to browse/login. Use FREELANCE_SCAN to find jobs without login,\n"
+                "  or ask King via TELEGRAM to create an account.]"
+            )
         return f"No credentials found for '{service}'"
     lines = []
     for c in matches:
@@ -15667,16 +15696,16 @@ async def tool_shell(cmd: str) -> str:
     if not cmd:
         return "[ERROR: SHELL <command>]"
 
-    # Fast intercept: commands that block forever on interactive prompts
+    # Fast intercept: commands that block forever on interactive prompts or are known dead-ends
     _interactive_blocks = [
         ("vercel login", (
             "[SHELL BLOCKED: 'vercel login' requires interactive browser auth — it will hang forever.\n"
-            "  Fix: Ask King to add VERCEL_TOKEN to .env\n"
-            "  King: https://vercel.com/account/tokens → New Token → add VERCEL_TOKEN=<token> to .env\n"
-            "  Then use DEPLOY <path> directly — it auto-uses the token."
+            "  Fix: VERCEL_API_KEY is already in .env — use DEPLOY <path> directly, no login needed."
         )),
-        ("railway login", "[SHELL BLOCKED: 'railway login' requires interactive auth. Add RAILWAY_TOKEN to .env instead."),
-        ("flyctl auth login", "[SHELL BLOCKED: 'flyctl auth login' requires interactive browser auth. Add FLY_API_TOKEN to .env instead."),
+        ("railway login", "[SHELL BLOCKED: 'railway login' requires interactive auth. Add RAILWAY_TOKEN to .env instead.]"),
+        ("flyctl auth login", "[SHELL BLOCKED: 'flyctl auth login' requires interactive browser auth. Add FLY_API_TOKEN to .env instead.]"),
+        # Upwork/Fiverr/LinkedIn/Freelancer via CLI/curl — Cloudflare blocks all of them
+        ("upwork.com", "[SHELL BLOCKED: Upwork blocks curl/shell requests with Cloudflare. Use FREELANCE_SCAN or BROWS_OPEN instead.]"),
     ]
     cmd_lower_check = cmd.lower()
     for _pat, _msg in _interactive_blocks:
@@ -25351,7 +25380,8 @@ async def tool_deploy(args: str) -> str:
         # Build deploy command — always non-interactive
         _vcmd = ["vercel", "deploy", "--yes", "--prod", "--name", project_name]
         # Inject token from env so auth never prompts (VERCEL_TOKEN env var is Vercel's own mechanism)
-        _vercel_token = os.getenv("VERCEL_TOKEN", "")
+        # Also accept VERCEL_API_KEY as a fallback (same value, different name in some .env setups)
+        _vercel_token = os.getenv("VERCEL_TOKEN") or os.getenv("VERCEL_API_KEY", "")
         _venv = {**os.environ}
         if _vercel_token:
             _vcmd += ["--token", _vercel_token]
