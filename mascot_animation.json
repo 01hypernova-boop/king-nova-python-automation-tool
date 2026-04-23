@@ -1,0 +1,65 @@
+import json
+
+def create_lottie_animation(output_file):
+    try:
+        # Define a simple Lottie animation structure
+        lottie_animation = {
+            "v": "5.7.4",  # Lottie version
+            "fr": 30,  # Frame rate
+            "ip": 0,  # In-point (start frame)
+            "op": 60,  # Out-point (end frame)
+            "w": 512,  # Width
+            "h": 512,  # Height
+            "nm": "iOS App Mascot Animation",
+            "ddd": 0,  # 2D animation
+            "assets": [],
+            "layers": [
+                {
+                    "ddd": 0,
+                    "ind": 1,
+                    "ty": 4,  # Shape layer
+                    "nm": "Mascot Body",
+                    "sr": 1,
+                    "ks": {
+                        "o": {"a": 0, "k": 100},  # Opacity
+                        "r": {"a": 0, "k": 0},  # Rotation
+                        "p": {"a": 1, "k": [
+                            {"i": {"x": 0.667, "y": 0.667}, "o": {"x": 0.333, "y": 0.333}, "t": 0, "s": [256, 256, 0]},
+                            {"i": {"x": 0.667, "y": 0.667}, "o": {"x": 0.333, "y": 0.333}, "t": 30, "s": [256, 300, 0]},
+                            {"t": 60, "s": [256, 256, 0]}
+                        ]},  # Position animation
+                        "a": {"a": 0, "k": [0, 0, 0]},  # Anchor point
+                        "s": {"a": 0, "k": [100, 100, 100]}  # Scale
+                    },
+                    "shapes": [
+                        {
+                            "ty": "el",  # Ellipse shape
+                            "p": {"a": 0, "k": [0, 0]},  # Position
+                            "s": {"a": 0, "k": [100, 100]},  # Size
+                            "nm": "Ellipse Path"
+                        },
+                        {
+                            "ty": "fl",  # Fill
+                            "c": {"a": 0, "k": [0.2, 0.6, 0.8, 1]},  # Color (RGBA)
+                            "o": {"a": 0, "k": 100},  # Opacity
+                            "nm": "Fill"
+                        }
+                    ],
+                    "ip": 0,
+                    "op": 60,
+                    "st": 0,
+                    "bm": 0
+                }
+            ]
+        }
+
+        # Write the Lottie animation JSON to a file
+        with open(output_file, 'w') as f:
+            json.dump(lottie_animation, f, indent=4)
+        print(f"Lottie animation saved to {output_file}")
+
+    except Exception as e:
+        print(f"An error occurred: {e}")
+
+# Create a Lottie animation JSON file
+create_lottie_animation("mascot_animation.json")

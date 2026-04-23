@@ -1,0 +1,27 @@
+<!DOCTYPE html>
+<html lang='en'>
+<head>
+    <meta charset='UTF-8'>
+    <meta name='viewport' content='width=device-width, initial-scale=1.0'>
+    <title>Generate Content</title>
+</head>
+<body>
+    <h2>Generate Content</h2>
+    <form method='POST' action='{{ url_for('generate_content') }}'>
+        <div class='form-group'>
+            <label for='topic'>Topic:</label>
+            <input type='text' id='topic' name='topic' required>
+        </div>
+        <div class='form-group'>
+            <label for='content_type'>Content Type:</label>
+            <select id='content_type' name='content_type' required>
+                <option value='blog_post'>Blog Post</option>
+                <option value='social_video'>Social Video Script</option>
+            </select>
+        </div>
+        <div class='form-group'>
+            <button type='submit' class='btn btn-primary'>Generate Content</button>
+        </div>
+    </form>
+</body>
+</html>

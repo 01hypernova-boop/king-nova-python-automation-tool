@@ -1,0 +1,62 @@
+# Nova Shadow Desktop
+# Headless XFCE + Xvfb + Chromium + xdotool, controlled over an HTTP API.
+# Built so Nova can SEE (screenshots) and ACT (click/type at coordinates)
+# inside an isolated Linux desktop without touching the Windows host's mouse.
+
+FROM ubuntu:22.04
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    DISPLAY=:99 \
+    SCREEN_W=1440 \
+    SCREEN_H=900 \
+    SCREEN_D=24 \
+    TZ=Europe/London \
+    LANG=en_GB.UTF-8 \
+    PYTHONUNBUFFERED=1
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        xvfb \
+        x11-utils \
+        x11-xserver-utils \
+        xdotool \
+        scrot \
+        imagemagick \
+        xfce4 \
+        xfce4-terminal \
+        dbus-x11 \
+        chromium-browser \
+        fonts-liberation \
+        fonts-noto-color-emoji \
+        ca-certificates \
+        curl \
+        wget \
+        unzip \
+        python3 \
+        python3-pip \
+        python3-venv \
+        locales \
+        sudo \
+        tini \
+    && locale-gen en_GB.UTF-8 \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN pip3 install --no-cache-dir \
+        flask==3.0.3 \
+        pillow==10.4.0 \
+        requests==2.32.3
+
+# Non-root user so Chromium will start
+RUN useradd -m -s /bin/bash -G sudo nova \
+    && echo "nova ALL=(ALL) NOPASSWD:ALL" >> /etc/sudoers \
+    && mkdir -p /home/nova/.config /shared \
+    && chown -R nova:nova /home/nova /shared
+
+WORKDIR /home/nova
+COPY --chown=nova:nova shadow_agent.py /home/nova/shadow_agent.py
+COPY --chown=nova:nova entrypoint.sh /home/nova/entrypoint.sh
+RUN chmod +x /home/nova/entrypoint.sh
+
+USER nova
+EXPOSE 7900
+
+ENTRYPOINT ["/usr/bin/tini", "--", "/home/nova/entrypoint.sh"]

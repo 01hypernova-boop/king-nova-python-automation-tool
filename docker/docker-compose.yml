@@ -1,0 +1,28 @@
+# Nova Shadow Desktop � isolated Linux GUI Nova can drive without
+# touching the Windows host cursor. Bound to localhost only.
+services:
+  nova-shadow:
+    build:
+      context: .
+      dockerfile: Dockerfile.nova-shadow
+    image: nova-shadow:latest
+    container_name: nova-shadow
+    restart: unless-stopped
+    shm_size: "1gb"      # Chromium needs shared memory or it crashes
+    mem_limit: 6g
+    cpus: 4.0
+    environment:
+      SCREEN_W: "1440"
+      SCREEN_H: "900"
+      SCREEN_D: "24"
+      DISPLAY: ":99"
+      TZ: "Europe/London"
+    ports:
+      - "127.0.0.1:7900:7900"   # control API � localhost only
+    volumes:
+      - nova-shadow-home:/home/nova
+      - ../downloads:/shared/downloads
+      - ../screenshots:/shared/screenshots
+
+volumes:
+  nova-shadow-home:

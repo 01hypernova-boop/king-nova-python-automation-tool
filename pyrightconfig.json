@@ -1,0 +1,11 @@
+{
+  "venvPath": "c:/Users/david/Desktop/Nova",
+  "venv": ".venv",
+  "extraPaths": [
+    "c:/Users/david/Desktop/Nova/tools"
+  ],
+  "typeCheckingMode": "off",
+  "reportMissingImports": "none",
+  "reportMissingModuleSource": "none",
+  "reportUndefinedVariable": "none"
+}

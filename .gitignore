@@ -1,0 +1,11 @@
+.env
+vault.json
+finances.json
+memory/
+logs/
+tasks/
+screenshots/
+downloads/
+__pycache__/
+
+king-nova-meeting-scheduler-landing-page/

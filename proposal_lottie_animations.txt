@@ -1,0 +1,29 @@
+Proposal for Lottie Animations for iOS App Mascot
+
+Introduction
+Hello [Client's Name],
+I am excited to submit my proposal for creating Lottie animations for your iOS app mascot. With a strong background in animation design and experience in integrating Lottie animations into mobile applications, I am confident in delivering high-quality, lightweight, and visually engaging animations that will enhance your app's user experience.
+
+Benefits of Using Lottie Animations
+Lottie animations are an excellent choice for modern app design due to their scalability, performance efficiency, and cross-platform compatibility. By using Lottie, your app mascot can come to life with smooth, vector-based animations that maintain high quality on all screen sizes. Additionally, Lottie files are lightweight, ensuring that your app remains fast and responsive without compromising on visual appeal.
+
+How It Meets Your Requirements
+Based on your project description, I will design animations that align with your app's branding and user experience goals. Whether it's a welcoming animation, loading indicator, or interactive mascot behavior, I will ensure the animations are engaging, polished, and seamlessly integrated into your iOS app. I will also provide revisions to ensure the final product meets your expectations.
+
+Deliverables
+1. Custom Lottie animations for your app mascot in JSON format.
+2. Integration guidance or support for embedding the animations into your iOS app.
+3. Revisions based on your feedback to ensure satisfaction.
+
+Timeline and Pricing
+I estimate completing the animations within [X days/weeks], depending on the complexity of the mascot's behavior. My proposed budget for this project is $100, which includes design, revisions, and delivery of the final assets.
+
+Next Steps
+If you’re ready to proceed, I’d be happy to discuss your mascot’s personality, animation ideas, and any specific requirements in more detail. Please feel free to reach out with any questions or additional details.
+
+Thank you for considering my proposal. I look forward to the opportunity to bring your iOS app mascot to life with stunning Lottie animations!
+
+Best regards,
+[Your Full Name]
+[Your Contact Information]
+[Your Portfolio or Relevant Work Samples]
