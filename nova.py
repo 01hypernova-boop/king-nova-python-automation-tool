@@ -415,7 +415,17 @@ def save_json(path: Path, data):
 def load_missions() -> str:
     data = load_json(MISSIONS_FILE, {"missions": []})
     lines = []
-    for m in data.get("missions", []):
+    # If there is an ACTIVE OPPORTUNITY, suppress mission spam — only show
+    # the top 3 active missions by priority. Stops Nova reading 17 stale
+    # "active" missions every cycle and getting paralysed.
+    _opp = load_active_opportunity()
+    _active_only = _opp is not None and _opp.get("status") == "active"
+    _missions_in = data.get("missions", [])
+    if _active_only:
+        _act = [m for m in _missions_in if m.get("status", "active") == "active"]
+        _act.sort(key=lambda m: int(m.get("priority", 9)))
+        _missions_in = _act[:3]
+    for m in _missions_in:
         status = m.get("status", "active")
         tag = f"[{status.upper()}]"
         # Compact display for done/waiting missions to save context tokens
@@ -428,11 +438,228 @@ def load_missions() -> str:
             lines.append(f"    ✓ {f}")
         for n in m.get("notes", []):
             lines.append(f"    • {n}")
+    if _active_only:
+        lines.append(f"\n  (showing top 3 of {len([x for x in data.get('missions', []) if x.get('status','active')=='active'])} active missions while ACTIVE OPPORTUNITY is in flight — finish or BLOCK it before opening more)")
     constraints = data.get("constraints", {})
     if constraints:
         lines.append(f"\n  Constraints: schedule={constraints.get('schedule','?')}, "
                       f"capital={constraints.get('capital','?')}, age={constraints.get('age','?')}")
     return "\n".join(lines)
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# ACTIVE OPPORTUNITY — single persistent plan that survives across cycles.
+# Stops Nova from re-deciding what to work on at the start of every cycle.
+# Schema: {name, plan: [steps], current_step: int, completed: [], evidence: [],
+#          status: active|done|blocked, started, block_reason, outcome}
+# ─────────────────────────────────────────────────────────────────────────────
+ACTIVE_OPPORTUNITY_FILE = MEMORY_DIR / "active_opportunity.json"
+OPPORTUNITY_HISTORY_FILE = MEMORY_DIR / "opportunity_history.jsonl"
+
+# Tools that are pure exploration — banned while an opportunity is active.
+# When opportunity is active, EXECUTE the next plan step instead of re-exploring.
+EXPLORATION_TOOLS = frozenset({
+    "regulatory_delta", "lateral_synthesize", "deep_research",
+    "friction_mine", "zero_to_one", "mission_create",
+    "revenue_streams", "opportunity_scan", "trending_topics",
+    "strategic_analysis",
+})
+
+
+def load_active_opportunity() -> dict | None:
+    """Return the active opportunity dict or None."""
+    if not ACTIVE_OPPORTUNITY_FILE.exists():
+        return None
+    try:
+        d = load_json(ACTIVE_OPPORTUNITY_FILE, {})
+        return d if d.get("name") else None
+    except Exception:
+        return None
+
+
+def save_active_opportunity(opp: dict) -> None:
+    save_json(ACTIVE_OPPORTUNITY_FILE, opp)
+
+
+def archive_active_opportunity() -> None:
+    """Append current opportunity to history file, then clear active file."""
+    opp = load_active_opportunity()
+    if not opp:
+        return
+    try:
+        with open(OPPORTUNITY_HISTORY_FILE, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(opp) + "\n")
+    except Exception:
+        pass
+    save_active_opportunity({})
+
+
+def format_active_opportunity() -> str:
+    """Render the active opportunity as a banner for the cycle prompt."""
+    opp = load_active_opportunity()
+    if not opp or opp.get("status") != "active":
+        return (
+            "🎯 NO ACTIVE OPPORTUNITY\n"
+            "  Your FIRST action this cycle MUST be either:\n"
+            "    1. OPPORTUNITY SET <name> | <step1> | <step2> | <step3> | ...   (3+ concrete steps)\n"
+            "    2. OPPORTUNITY RESUME <name>   (re-activate a recent BLOCKED opportunity)\n"
+            "  Pick ONE money-making opportunity. Write 3-7 concrete executable steps. Commit.\n"
+            "  Until then you may use REGULATORY_DELTA / LATERAL_SYNTHESIZE / DEEP_RESEARCH ONCE\n"
+            "  to choose, then COMMIT — do not loop on exploration.\n"
+        )
+    name = opp.get("name", "(unnamed)")
+    plan = opp.get("plan", [])
+    cur  = int(opp.get("current_step", 0))
+    completed = opp.get("completed", [])
+    started = (opp.get("started", "") or "")[:16]
+    lines = [
+        f"🎯 ACTIVE OPPORTUNITY: {name}",
+        f"   Started: {started} | Step: {min(cur+1, len(plan))}/{len(plan)}",
+        f"   PLAN:",
+    ]
+    for i, step in enumerate(plan):
+        if i < cur:
+            mark = "  ✓"
+        elif i == cur:
+            mark = "  ▶"
+        else:
+            mark = "   "
+        lines.append(f"  {mark} Step {i+1}: {step}")
+    if cur >= len(plan):
+        lines.append("\n  ALL STEPS COMPLETE — call: OPPORTUNITY DONE | <revenue or measurable outcome>")
+    else:
+        lines.append(f"\n  ▶ DO STEP {cur+1} NOW. After completing it: OPPORTUNITY NEXT [evidence/note]")
+    if completed:
+        lines.append(f"\n  Recent evidence: {completed[-1][:200]}")
+    lines.append(
+        "\n  RULES while opportunity active:\n"
+        "    • EXECUTE the current step. Do not pick a new opportunity.\n"
+        "    • BANNED tools (you've already chosen — exploration is over):\n"
+        "      REGULATORY_DELTA, LATERAL_SYNTHESIZE, DEEP_RESEARCH, FRICTION_MINE,\n"
+        "      ZERO_TO_ONE, MISSION_CREATE, REVENUE_STREAMS, OPPORTUNITY_SCAN.\n"
+        "    • If physically blocked (need credentials/payment/King): OPPORTUNITY BLOCK <reason>\n"
+        "    • If the step itself is wrong: OPPORTUNITY EDIT <step_num> | <new step text>\n"
+    )
+    return "\n".join(lines)
+
+
+def tool_opportunity(arg: str) -> str:
+    """Manage the single ACTIVE OPPORTUNITY across cycles.
+    Subcommands: SET, NEXT, DONE, BLOCK, RESUME, SHOW, CLEAR, EDIT.
+    """
+    arg = (arg or "").strip()
+    if not arg:
+        return ("[OPPORTUNITY] subcommands:\n"
+                "  OPPORTUNITY SET <name> | <step1> | <step2> | <step3> | ...\n"
+                "  OPPORTUNITY NEXT [evidence/note]   — mark current step done, advance\n"
+                "  OPPORTUNITY DONE [outcome]         — mark whole opportunity complete\n"
+                "  OPPORTUNITY BLOCK <reason>         — mark blocked, free yourself to pick another\n"
+                "  OPPORTUNITY RESUME <name>          — re-activate a previously blocked one\n"
+                "  OPPORTUNITY SHOW                   — print current state\n"
+                "  OPPORTUNITY CLEAR                  — abandon current (use sparingly)\n"
+                "  OPPORTUNITY EDIT <step#> | <new text>")
+    parts = arg.split(None, 1)
+    sub = parts[0].upper()
+    rest = parts[1].strip() if len(parts) > 1 else ""
+
+    if sub == "SHOW":
+        return format_active_opportunity()
+
+    if sub == "SET":
+        if not rest or "|" not in rest:
+            return "[OPPORTUNITY SET] Format: OPPORTUNITY SET <name> | <step1> | <step2> | <step3> | ..."
+        chunks = [c.strip() for c in rest.split("|") if c.strip()]
+        if len(chunks) < 4:
+            return f"[OPPORTUNITY SET] Need a name + at least 3 concrete steps. You gave {len(chunks)} chunks."
+        name = chunks[0]
+        plan = chunks[1:]
+        existing = load_active_opportunity()
+        if existing and existing.get("status") == "active":
+            return (f"[OPPORTUNITY SET] BLOCKED — '{existing.get('name')}' is already active "
+                    f"(step {existing.get('current_step',0)+1}/{len(existing.get('plan',[]))}). "
+                    f"Use OPPORTUNITY DONE / BLOCK / CLEAR first.")
+        opp = {
+            "name": name,
+            "plan": plan,
+            "current_step": 0,
+            "completed": [],
+            "evidence": [],
+            "status": "active",
+            "started": datetime.now(timezone.utc).isoformat(),
+            "block_reason": "",
+            "outcome": "",
+        }
+        save_active_opportunity(opp)
+        return (f"[OPPORTUNITY SET] '{name}' active. {len(plan)} steps planned.\n"
+                f"  ▶ Step 1: {plan[0]}\n"
+                f"  Execute step 1 NOW. After it's done: OPPORTUNITY NEXT <evidence>")
+
+    opp = load_active_opportunity()
+    if not opp or opp.get("status") != "active":
+        return "[OPPORTUNITY] No active opportunity. Use OPPORTUNITY SET <name> | step1 | step2 | ..."
+
+    if sub == "NEXT":
+        cur = int(opp.get("current_step", 0))
+        plan = opp.get("plan", [])
+        if cur >= len(plan):
+            return ("[OPPORTUNITY NEXT] All plan steps already done. "
+                    "Call OPPORTUNITY DONE | <outcome> to close it out.")
+        completed_step = plan[cur]
+        evidence = rest or "(no evidence note)"
+        opp.setdefault("completed", []).append(f"step {cur+1}: {completed_step} — {evidence}")
+        opp["current_step"] = cur + 1
+        save_active_opportunity(opp)
+        if cur + 1 >= len(plan):
+            return (f"[OPPORTUNITY NEXT] ✓ Step {cur+1} done. ALL STEPS COMPLETE. "
+                    f"Call OPPORTUNITY DONE | <revenue or outcome> to close.")
+        return (f"[OPPORTUNITY NEXT] ✓ Step {cur+1} done.\n"
+                f"  ▶ Step {cur+2}/{len(plan)}: {plan[cur+1]}\n"
+                f"  Execute it next.")
+
+    if sub == "DONE":
+        opp["status"] = "done"
+        opp["outcome"] = rest or "(no outcome recorded)"
+        opp["closed"] = datetime.now(timezone.utc).isoformat()
+        save_active_opportunity(opp)
+        archive_active_opportunity()
+        return (f"[OPPORTUNITY DONE] '{opp['name']}' archived. Outcome: {opp['outcome']}\n"
+                f"  Pick the next one with OPPORTUNITY SET ...")
+
+    if sub == "BLOCK":
+        if not rest:
+            return "[OPPORTUNITY BLOCK] Need a reason. Format: OPPORTUNITY BLOCK <reason>"
+        opp["status"] = "blocked"
+        opp["block_reason"] = rest
+        opp["blocked_at"] = datetime.now(timezone.utc).isoformat()
+        save_active_opportunity(opp)
+        archive_active_opportunity()
+        return (f"[OPPORTUNITY BLOCK] '{opp['name']}' marked BLOCKED: {rest}\n"
+                f"  Archived. You may now pick a new opportunity (OPPORTUNITY SET ...). "
+                f"Consider TASK HIGH | <unblock task> | <details> to King.")
+
+    if sub == "CLEAR":
+        archive_active_opportunity()
+        return f"[OPPORTUNITY CLEAR] '{opp['name']}' abandoned and archived. Pick a new one."
+
+    if sub == "EDIT":
+        if "|" not in rest:
+            return "[OPPORTUNITY EDIT] Format: OPPORTUNITY EDIT <step_num> | <new step text>"
+        nstr, new_text = rest.split("|", 1)
+        try:
+            n = int(nstr.strip()) - 1
+        except ValueError:
+            return "[OPPORTUNITY EDIT] step_num must be an integer."
+        plan = opp.get("plan", [])
+        if not (0 <= n < len(plan)):
+            return f"[OPPORTUNITY EDIT] step_num {n+1} out of range (1..{len(plan)})."
+        plan[n] = new_text.strip()
+        save_active_opportunity(opp)
+        return f"[OPPORTUNITY EDIT] Step {n+1} updated to: {new_text.strip()}"
+
+    if sub == "RESUME":
+        return "[OPPORTUNITY RESUME] Not yet implemented — use OPPORTUNITY SET to start fresh."
+
+    return f"[OPPORTUNITY] Unknown subcommand '{sub}'. Try SHOW for options."
 
 
 def load_memory() -> str:
@@ -1140,6 +1367,7 @@ _context: BrowserContext | None = None
 _page: Page | None = None
 _browser_name: str = ""   # "camoufox" | "firefox" | "chromium" — set in get_page()
 _camoufox_permanently_failed: bool = False  # set True on first failure → no wasteful retries
+_vision_read_429_until: float = 0.0          # epoch time until which VISION_READ is throttled after 429
 
 # Stealth JS injected on every new page to defeat headless/bot detection
 _STEALTH_JS = """
@@ -1311,6 +1539,16 @@ async def get_page() -> Page:
                     if not _geoip_flag:
                         # Both attempts failed — give up for this process lifetime
                         _camoufox_permanently_failed = True
+                        # But if the binary now exists on disk, allow retry next call
+                        try:
+                            import camoufox as _cf_check
+                            _cf_bin = Path(_cf_check.__file__).parent / "browserforge" / "headers"
+                            # Binary presence probe: if camoufox package directory has firefox binary folder
+                            _cf_bin_dirs = list(Path(_cf_check.__file__).parent.glob("*firefox*"))
+                            if _cf_bin_dirs:
+                                _camoufox_permanently_failed = False  # binary exists, allow retry
+                        except Exception:
+                            pass
 
         if not _camoufox_ok:
             pw = await async_playwright().start()
@@ -13743,8 +13981,19 @@ async def tool_vision_read(args: str) -> str:
     Example: VISION_READ latest | What does this CAPTCHA say?
     Example: VISION_READ screenshots/upwork.png | Is there a CAPTCHA? What fields need filling?
     Requires GITHUB_TOKEN (uses GPT-4o via GitHub Models — free with Copilot Pro)"""
+    global _vision_read_429_until
+    import time as _vr_time
     if not _GPT_ESCALATION_ENABLED or not _gpt_co_agent:
         return "[VISION_READ: GITHUB_TOKEN not set — add to .env for GPT-4o vision access]"
+    # Rate-limit cooldown: if previous call got 429, wait before retrying
+    _now = _vr_time.time()
+    if _now < _vision_read_429_until:
+        _wait = int(_vision_read_429_until - _now)
+        return (
+            f"[VISION_READ RATE-LIMITED: cooldown {_wait}s remaining. "
+            f"Use SHADOW_GET_TEXT to read page text without the vision API, "
+            f"or wait {_wait} seconds before retrying VISION_READ.]"
+        )
 
     import base64
     parts = [p.strip() for p in args.split("|", 1)]
@@ -13810,10 +14059,27 @@ async def tool_vision_read(args: str) -> str:
                 "https://models.inference.ai.azure.com/chat/completions",
                 headers=headers, json=payload
             )
+            if r.status_code == 429:
+                import time as _vr_time2
+                _vision_read_429_until = _vr_time2.time() + 90  # 90s cooldown after rate limit
+                return (
+                    f"[VISION_READ RATE-LIMITED: 429 received. 90-second cooldown started.\n"
+                    f"Do NOT retry VISION_READ for 90s. Use SHADOW_GET_TEXT instead to extract "
+                    f"page text without needing the vision API.]"
+                )
             r.raise_for_status()
             result = r.json()["choices"][0]["message"]["content"]
         return f"=== VISION_READ: {img_path.name} ===\nQ: {question}\n\n{result}"
     except Exception as e:
+        _e_str = str(e)
+        if "429" in _e_str:
+            import time as _vr_time3
+            _vision_read_429_until = _vr_time3.time() + 90
+            return (
+                f"[VISION_READ RATE-LIMITED: 429 received. 90-second cooldown started.\n"
+                f"Do NOT retry VISION_READ for 90s. Use SHADOW_GET_TEXT instead to extract "
+                f"page text without needing the vision API.]"
+            )
         return f"[VISION_READ FAILED: {e}]"
 
 
@@ -20462,40 +20728,51 @@ async def tool_regulatory_delta(args: str = "") -> str:
     source_filter = args.strip().lower() if args.strip() else ""
     results = []
 
-    # ── Stripe API changelog ──
+    # ── Stripe API changelog (HTML, RSS was removed by Stripe) ──
     if not source_filter or source_filter in ("stripe", "all"):
         try:
-            _req = _ur.Request("https://stripe.com/blog/changelog.rss",
+            _req = _ur.Request("https://stripe.com/blog/changelog",
                                 headers={"User-Agent": _random_ua()})
-            with _ur.urlopen(_req, timeout=10) as _resp:
-                _content = _resp.read().decode("utf-8", errors="replace")
-            _items = re.findall(r'<item[^>]*>(.*?)</item>', _content, re.DOTALL)[:6]
-            if _items:
-                results.append("=== STRIPE CHANGELOG ===")
-                for item in _items:
-                    _t = re.search(r'<title[^>]*>(?:<!\[CDATA\[)?(.*?)(?:\]\]>)?</title>', item)
-                    _d = re.search(r'<description[^>]*>(?:<!\[CDATA\[)?(.*?)(?:\]\]>)?</description>', item)
-                    _date = re.search(r'<pubDate>(.*?)</pubDate>', item)
-                    _title = _t.group(1).strip() if _t else "?"
-                    _desc  = re.sub(r'<[^>]+>', '', _d.group(1)).strip()[:200] if _d else ""
-                    _when  = _date.group(1).strip()[:16] if _date else ""
-                    results.append(f"  [{_when}] {_title}\n    {_desc}")
-                    # Surface the strategic implication
-                    results.append(f"    → Gap question: who was doing this manually before this API existed?")
+            with _ur.urlopen(_req, timeout=15) as _resp:
+                _raw_stripe = _resp.read().decode("utf-8", errors="replace")
+            # Strip scripts/styles, collapse tags to spaces
+            _sc = re.sub(r'<script[^>]*>.*?</script>', ' ', _raw_stripe, flags=re.DOTALL)
+            _sc = re.sub(r'<style[^>]*>.*?</style>', ' ', _sc, flags=re.DOTALL)
+            _sc = re.sub(r'<[^>]+>', ' ', _sc)
+            _sc = re.sub(r'[ \t]+', ' ', _sc)
+            _sc = re.sub(r'\n{3,}', '\n\n', _sc).strip()
+            # Find the first recent month section (e.g. "Apr 2026")
+            _mo = re.search(
+                r'(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\s+20\d\d',
+                _sc
+            )
+            if _mo:
+                _snip = _sc[_mo.start():_mo.start() + 2500].strip()
+                results.append(f"=== STRIPE CHANGELOG ===\n{_snip[:2000]}")
+                results.append("    → Gap question: who was doing this manually before this API existed?")
+            else:
+                results.append("  [Stripe changelog: page fetched but no month headings found]")
         except Exception as e:
             results.append(f"  [Stripe changelog: {e}]")
 
-    # ── OpenAI platform changelog (new models = new automation possibilities) ──
+    # ── OpenAI news RSS (platform changelog SPA is JS-only; RSS is reliable) ──
     if not source_filter or source_filter in ("openai", "all"):
         try:
-            _req2 = _ur.Request("https://platform.openai.com/docs/changelog",
+            _req2 = _ur.Request("https://openai.com/news/rss.xml",
                                  headers={"User-Agent": _random_ua()})
             with _ur.urlopen(_req2, timeout=10) as _resp2:
-                _raw = _resp2.read().decode("utf-8", errors="replace")
-            _text = re.sub(r'<[^>]+>', ' ', _raw)
-            _text = re.sub(r'\s+', ' ', _text)[:1000].strip()
-            if _text:
-                results.append(f"\n=== OPENAI PLATFORM CHANGES ===\n  {_text[:500]}")
+                _raw2 = _resp2.read().decode("utf-8", errors="replace")
+            _items2 = re.findall(r'<item[^>]*>(.*?)</item>', _raw2, re.DOTALL)[:6]
+            if _items2:
+                results.append("\n=== OPENAI PLATFORM CHANGES ===")
+                for _it2 in _items2:
+                    _t2 = re.search(r'<title[^>]*>(?:<!\[CDATA\[)?(.*?)(?:\]\]>)?</title>', _it2)
+                    _d2 = re.search(r'<description[^>]*>(?:<!\[CDATA\[)?(.*?)(?:\]\]>)?</description>', _it2)
+                    _dt2 = re.search(r'<pubDate>(.*?)</pubDate>', _it2)
+                    _title2 = re.sub(r'<[^>]+>', '', _t2.group(1)).strip() if _t2 else "?"
+                    _desc2  = re.sub(r'<[^>]+>', '', _d2.group(1)).strip()[:200] if _d2 else ""
+                    _when2  = _dt2.group(1).strip()[:16] if _dt2 else ""
+                    results.append(f"  [{_when2}] {_title2}\n    {_desc2}")
                 results.append(f"  → Gap question: what old SaaS category just became redundant?")
         except Exception as e:
             results.append(f"  [OpenAI changelog: {e}]")
@@ -22133,6 +22410,18 @@ TOOL_DESCRIPTIONS = """TOOLS — respond ONLY as JSON: {"thought": "...", "tool"
 
 FORMAT RULES: use | to separate multiple arguments. No markdown. No text before/after JSON.
 
+── ACTIVE OPPORTUNITY (the spine of every cycle) ─────────
+OPPORTUNITY SET <name> | <step1> | <step2> | <step3> | ...   commit to ONE plan (3+ concrete steps)
+OPPORTUNITY NEXT [evidence]              mark current step done, advance to the next
+OPPORTUNITY DONE [outcome]               close out the opportunity (record revenue/result)
+OPPORTUNITY BLOCK <reason>               mark blocked (need King/credentials/payment) — frees you to pick another
+OPPORTUNITY SHOW                         print current plan + step pointer
+OPPORTUNITY EDIT <step#> | <new text>    fix a wrong step
+OPPORTUNITY CLEAR                        abandon current opportunity (use sparingly)
+RULE: while an opportunity is ACTIVE, EXECUTE the current step — do NOT call REGULATORY_DELTA,
+      LATERAL_SYNTHESIZE, DEEP_RESEARCH, FRICTION_MINE, ZERO_TO_ONE, MISSION_CREATE,
+      REVENUE_STREAMS, OPPORTUNITY_SCAN. Exploration is over once you've committed.
+
 ── RESEARCH ──────────────────────────────────────────────
 SEARCH <query>                          DuckDuckGo top results
 BROWSE <url>                            load page (browser session persists)
@@ -22508,6 +22797,7 @@ _TOOL_COMMAND_MAP: dict[str, str] = {
     "STUDY": "study", "DOWNLOAD": "download", "VIDEO_INFO": "video_info",
     "VIDEO_CLIP": "video_clip", "FILE_INPUT": "file_input",
     "MISSION_CREATE": "mission_create", "MISSION_COMPLETE": "mission_complete", "MISSION_REVIEW": "mission_review",
+    "OPPORTUNITY": "opportunity", "OPP": "opportunity",
     "OSINT": "osint", "API_CALL": "api_call",
     "SEARCH_AND_READ": "search_and_read", "REMEMBER": "remember", "FORGET": "forget",
     "WAIT": "wait", "SCHEDULE": "schedule", "JINA_READ": "jina_read",
@@ -22518,7 +22808,8 @@ _TOOL_COMMAND_MAP: dict[str, str] = {
     "GENERATE_IMAGE": "generate_image", "TRANSLATE": "translate",
     "OCR_IMAGE": "ocr_image", "MEM0_SAVE": "mem0_save",
     "MEM0_SEARCH": "mem0_search",
-    "HYPOTHESIZE": "hypothesize", "UPDATE_HYPOTHESIS": "update_hypothesis",
+    "HYPOTHESIS": "hypothesize", "HYPOTHESIZE": "hypothesize",
+    "UPDATE_HYPOTHESIS": "update_hypothesis",
     "LIST_HYPOTHESES": "list_hypotheses", "DECOMPOSE": "decompose",
     "VERIFY": "verify", "DEBATE": "debate", "SET_GOAL": "set_goal",
     "THINK": "think", "DONE": "done",
@@ -22891,14 +23182,28 @@ _TOOL_COMMAND_MAP: dict[str, str] = {
     "NEGOTIATE":         "negotiate",
     "CROWDWORK":         "crowdwork",
     # Shadow Desktop — pure-pixel control of an isolated Linux GUI
-    "SHADOW_SEE":    "shadow_see",
-    "SHADOW_CLICK":  "shadow_click",
+    "SHADOW_SEE":      "shadow_see",
+    "SHADOW_CLICK":    "shadow_click",
     "SHADOW_CLICK_ELEMENT": "shadow_click_element",
-    "SHADOW_TYPE":   "shadow_type",
-    "SHADOW_KEY":    "shadow_key",
-    "SHADOW_SCROLL": "shadow_scroll",
-    "SHADOW_OPEN":   "shadow_open",
-    "VISION_READ":   "vision_read",
+    "SHADOW_TYPE":     "shadow_type",
+    "SHADOW_KEY":      "shadow_key",
+    "SHADOW_SCROLL":   "shadow_scroll",
+    "SHADOW_OPEN":     "shadow_open",
+    "SHADOW_GET_TEXT": "shadow_get_text",
+    "SHADOW_READ":     "shadow_get_text",
+    # BrowserOS — native Chromium browser with MCP server (better than Shadow Desktop)
+    "BROWS_OPEN":        "brows_open",
+    "BROWS_GET_TEXT":    "brows_get_text",
+    "BROWS_READ":        "brows_get_text",
+    "BROWS_SNAPSHOT":    "brows_snapshot",
+    "BROWS_SCREENSHOT":  "brows_screenshot",
+    "BROWS_CLICK":       "brows_click",
+    "BROWS_FILL":        "brows_fill",
+    "BROWS_TYPE":        "brows_fill",
+    "BROWS_KEY":         "brows_key",
+    "BROWS_SCROLL":      "brows_scroll",
+    "BROWS_STATUS":      "brows_status",
+    "VISION_READ":     "vision_read",
     "ANALYSE":       "vision_read",
     "IMAGE_READ":    "vision_read",
     # Phase 3 — Builder's Toolkit
@@ -23381,7 +23686,357 @@ async def tool_shadow_open(args: str) -> str:
         )
     return f"[ERR] {res.get('error')}"
 
+
+async def tool_shadow_get_text(args: str = "") -> str:
+    """Extract visible text from the current shadow desktop browser page — no vision API needed.
+    Uses clipboard: focuses address bar → copies URL → fetches page text via crawl4ai/requests.
+    Format: SHADOW_GET_TEXT            — extract text from current page
+    Format: SHADOW_GET_TEXT <url>      — navigate to URL first, then extract text
+    Use this instead of VISION_READ when vision API is rate-limited (429 errors)."""
+    if not _shadow_alive():
+        return "[SHADOW_DOWN] Shadow Desktop unreachable."
+
+    import asyncio as _aio
+
+    # If a URL is explicitly provided, use it directly — skip clipboard trick entirely
+    nav_url = args.strip()
+    if nav_url and nav_url.startswith("http"):
+        _shadow.open_browser(nav_url)
+        await _aio.sleep(3.5)
+        current_url = nav_url
+    else:
+        # No URL provided — try to detect current URL via address bar clipboard trick
+        current_url = ""
+        try:
+            _shadow.key("ctrl+l")
+            await _aio.sleep(0.4)
+            _shadow.key("ctrl+a")
+            await _aio.sleep(0.2)
+            _shadow.key("ctrl+c")
+            await _aio.sleep(0.3)
+            clip_res = _shadow.shell("xclip -o -selection clipboard 2>/dev/null || xsel --clipboard --output 2>/dev/null || echo ''", timeout=8)
+            current_url = (clip_res.get("stdout") or clip_res.get("result") or "").strip()
+            _shadow.key("Escape")
+            await _aio.sleep(0.2)
+        except Exception:
+            pass
+        # Fallback: window title
+        if not current_url or not current_url.startswith("http"):
+            try:
+                title_res = _shadow.shell("DISPLAY=:99 xdotool getactivewindow getwindowname 2>/dev/null | head -1", timeout=8)
+                current_url = (title_res.get("stdout") or title_res.get("result") or "").strip()
+            except Exception:
+                pass
+        if not current_url or not current_url.startswith("http"):
+            return (
+                "[SHADOW_GET_TEXT FAILED: could not determine current page URL.\n"
+                "Tip: Use SHADOW_GET_TEXT <full_url> to supply the URL explicitly.]"
+            )
+
+    # Step 2: fetch page text using crawl4ai or requests fallback
+    try:
+        from crawl4ai import AsyncWebCrawler, BrowserConfig, CrawlerRunConfig
+        _cfg = BrowserConfig(headless=True, verbose=False)
+        _run = CrawlerRunConfig(word_count_threshold=5, excluded_tags=["script", "style", "nav", "footer"])
+        async with AsyncWebCrawler(config=_cfg) as _crawler:
+            _result = await _crawler.arun(url=current_url, config=_run)
+        text = _result.markdown or _result.extracted_content or ""
+        if text:
+            # Truncate to ~8000 chars to avoid overwhelming context
+            if len(text) > 8000:
+                text = text[:8000] + "\n...[truncated]"
+            return f"=== SHADOW_GET_TEXT: {current_url} ===\n\n{text}"
+    except Exception:
+        pass
+
+    # Fallback: plain requests
+    try:
+        import urllib.request as _ur
+        req = _ur.Request(current_url, headers={"User-Agent": "Mozilla/5.0"})
+        with _ur.urlopen(req, timeout=15) as _resp:
+            raw = _resp.read().decode("utf-8", errors="ignore")
+        # Strip HTML tags
+        import re as _re
+        text = _re.sub(r"<[^>]+>", " ", raw)
+        text = _re.sub(r"\s+", " ", text).strip()
+        if len(text) > 8000:
+            text = text[:8000] + "\n...[truncated]"
+        return f"=== SHADOW_GET_TEXT (raw): {current_url} ===\n\n{text}"
+    except Exception as _e2:
+        return f"[SHADOW_GET_TEXT FAILED: could not fetch {current_url}: {_e2}]"
+
+
 # ==================== END SHADOW DESKTOP TOOLS ====================
+
+
+# ==================== BROWSEROS NATIVE BROWSER TOOLS ====================
+# BrowserOS is an open-source Chromium-fork browser with a built-in MCP server.
+# Better bot evasion than Shadow Desktop (real Chromium, full browser fingerprint).
+# Prerequisites: Install BrowserOS from https://browseros.ai, launch it,
+# then go to Settings → BrowserOS as MCP and enable the MCP server.
+# Default MCP URL: http://127.0.0.1:9239/mcp (override via BROWSEROS_MCP_URL env var)
+#
+# Real tool names discovered from BrowserOS source (apps/server/src/tools/):
+#   navigation.ts: navigate_page, new_hidden_page, get_active_page, list_pages, close_page, wait_for
+#   input.ts:      click, click_at, fill, press_key, scroll, select_option
+#   snapshot.ts:   take_snapshot, take_enhanced_snapshot, get_page_content, take_screenshot
+#   dom.ts:        get_dom, search_dom, evaluate_script
+
+_brows_page_id: int | None = None  # currently tracked BrowserOS page ID
+
+
+def _brows_mcp_url() -> str:
+    return os.environ.get("BROWSEROS_MCP_URL", "http://127.0.0.1:9000/mcp")
+
+
+async def _brows_call(tool_name: str, args_dict: dict) -> tuple[str, bytes | None, str | None]:
+    """Call a BrowserOS MCP tool. Returns (text, image_bytes_or_None, error_or_None)."""
+    try:
+        from fastmcp import Client as _MCPClient
+        async with _MCPClient(_brows_mcp_url()) as _mc:
+            result = await _mc.call_tool(tool_name, args_dict)
+        texts: list[str] = []
+        image_bytes: bytes | None = None
+        content = getattr(result, "content", None) or []
+        for block in content:
+            if hasattr(block, "text") and block.text:
+                texts.append(block.text)
+            elif hasattr(block, "data") and hasattr(block, "mimeType"):
+                import base64 as _b64
+                image_bytes = _b64.b64decode(block.data)
+        # Fallback for fastmcp versions that return a plain object
+        if not texts and not image_bytes:
+            texts.append(str(getattr(result, "data", result)))
+        return "\n".join(texts), image_bytes, None
+    except ImportError:
+        return "", None, "fastmcp not installed — run: pip install fastmcp"
+    except Exception as _be:
+        _msg = str(_be)
+        if any(x in _msg.lower() for x in ("connection", "connect", "refused", "timeout", "network")):
+            return "", None, (
+                "BROWS_DOWN — BrowserOS is not running or MCP is disabled. "
+                "YOU cannot install this — TELEGRAM King: 'Please launch BrowserOS and enable MCP in Settings → BrowserOS as MCP.' "
+                "Then PIVOT to Shadow Desktop."
+            )
+        return "", None, _msg
+
+
+async def _brows_resolve_page() -> tuple[int | None, str | None]:
+    """Return the currently tracked page ID, auto-detecting via get_active_page if not set."""
+    global _brows_page_id
+    if _brows_page_id is not None:
+        return _brows_page_id, None
+    text, _, err = await _brows_call("get_active_page", {})
+    if err:
+        return None, err
+    import re as _re_bp
+    m = _re_bp.search(r"page[:\s]+(\d+)", text, _re_bp.IGNORECASE)
+    if m:
+        _brows_page_id = int(m.group(1))
+        return _brows_page_id, None
+    return None, "No active page — use BROWS_OPEN <url> first"
+
+
+async def tool_brows_open(args: str) -> str:
+    """Open a URL in BrowserOS (hidden background tab; won't steal your focus).
+    Tracks the returned page ID for subsequent BROWS_* commands.
+    Format: BROWS_OPEN <url>
+    Example: BROWS_OPEN https://upwork.com/nx/find-work"""
+    global _brows_page_id
+    url = args.strip()
+    if not url:
+        return "[BROWS_OPEN: provide a URL]"
+    if not url.startswith("http"):
+        url = "https://" + url
+    text, _, err = await _brows_call("new_hidden_page", {"url": url, "background": True})
+    if err:
+        return f"[{err}]"
+    import re as _re_bo
+    m = _re_bo.search(r"Page ID:\s*(\d+)", text)
+    if m:
+        _brows_page_id = int(m.group(1))
+    return (
+        f"[BROWS_OPEN] {url}\n{text}\nActive page ID: {_brows_page_id}\n"
+        f"Next: BROWS_GET_TEXT to read page content, or BROWS_SNAPSHOT to see interactive elements."
+    )
+
+
+async def tool_brows_get_text(args: str) -> str:
+    """Extract page content as clean markdown from BrowserOS — no vision API needed.
+    Far better than SHADOW_GET_TEXT: real browser rendering, JavaScript executed, no clipboard tricks.
+    Format: BROWS_GET_TEXT              — extract current BrowserOS page
+    Format: BROWS_GET_TEXT <url>        — navigate to URL then extract
+    Use this as the primary way to read web page content."""
+    global _brows_page_id
+    url = args.strip()
+    if url.startswith("http"):
+        nav_text, _, nav_err = await _brows_call("new_hidden_page", {"url": url, "background": True})
+        if nav_err:
+            return f"[BROWS_GET_TEXT: navigation failed — {nav_err}]"
+        import re as _re_bgt
+        m = _re_bgt.search(r"Page ID:\s*(\d+)", nav_text)
+        if m:
+            _brows_page_id = int(m.group(1))
+        import asyncio as _aio_bgt
+        await _aio_bgt.sleep(2.5)  # let page fully render
+    page_id, err = await _brows_resolve_page()
+    if err:
+        return f"[BROWS_GET_TEXT: {err}]"
+    text, _, err = await _brows_call("get_page_content", {"page": page_id, "includeLinks": True})
+    if err:
+        return f"[BROWS_GET_TEXT: {err}]"
+    if not text or text.strip() in ("", "None"):
+        return "[BROWS_GET_TEXT: page returned no text content — try BROWS_SNAPSHOT to check state]"
+    if len(text) > 8000:
+        text = text[:8000] + "\n...[truncated — page has more content]"
+    return f"=== BROWS_GET_TEXT (page {page_id}) ===\n\n{text}"
+
+
+async def tool_brows_snapshot(args: str = "") -> str:
+    """Get BrowserOS page accessibility tree — flat list of all interactive elements with IDs.
+    Use element IDs with BROWS_CLICK and BROWS_FILL. Equivalent to Shadow Desktop SoM overlay.
+    Format: BROWS_SNAPSHOT"""
+    page_id, err = await _brows_resolve_page()
+    if err:
+        return f"[BROWS_SNAPSHOT: {err}]"
+    text, _, err = await _brows_call("take_snapshot", {"page": page_id})
+    if err:
+        return f"[BROWS_SNAPSHOT: {err}]"
+    return (
+        f"=== BROWS_SNAPSHOT (page {page_id}) ===\n{text}\n"
+        f"Use BROWS_CLICK <id> to click, BROWS_FILL <id> | <text> to type."
+    )
+
+
+async def tool_brows_screenshot(args: str = "") -> str:
+    """Take a screenshot of the current BrowserOS page and save it for VISION_READ.
+    Format: BROWS_SCREENSHOT
+    After: VISION_READ screenshots/<filename> | <question>"""
+    page_id, err = await _brows_resolve_page()
+    if err:
+        return f"[BROWS_SCREENSHOT: {err}]"
+    text, img_bytes, err = await _brows_call("take_screenshot", {"page": page_id, "format": "png"})
+    if err:
+        return f"[BROWS_SCREENSHOT: {err}]"
+    if not img_bytes:
+        return "[BROWS_SCREENSHOT: no image data returned from BrowserOS]"
+    import time as _t_bs
+    fname = f"browseros_{int(_t_bs.time())}.png"
+    ss_dir = BASE_DIR / "screenshots"
+    ss_dir.mkdir(exist_ok=True)
+    (ss_dir / fname).write_bytes(img_bytes)
+    return (
+        f"[BROWS_SCREENSHOT] Saved to screenshots/{fname}\n"
+        f"Next: VISION_READ screenshots/{fname} | <your question about the page>"
+    )
+
+
+async def tool_brows_click(args: str) -> str:
+    """Click an element or coordinates in BrowserOS.
+    Format: BROWS_CLICK <element_id>      — click by element ID (from BROWS_SNAPSHOT)
+    Format: BROWS_CLICK <x>,<y>           — click at pixel coordinates
+    Format: BROWS_CLICK <x>,<y>,right     — right-click
+    Format: BROWS_CLICK <x>,<y>,double    — double-click
+    Example: BROWS_CLICK 47  /  BROWS_CLICK 840,412"""
+    page_id, err = await _brows_resolve_page()
+    if err:
+        return f"[BROWS_CLICK: {err}]"
+    arg = args.strip()
+    import re as _re_bc
+    if _re_bc.match(r"^\d+$", arg):
+        element_id = int(arg)
+        text, _, err = await _brows_call("click", {"page": page_id, "element": element_id})
+        if err:
+            return f"[BROWS_CLICK: {err}]"
+        return f"[BROWS_CLICK] Clicked element [{element_id}]: {text}"
+    m = _re_bc.match(r"^(\d+),(\d+)(?:,(right|double|left))?$", arg)
+    if m:
+        x, y = int(m.group(1)), int(m.group(2))
+        modifier = m.group(3) or "left"
+        button = "right" if modifier == "right" else "left"
+        click_count = 2 if modifier == "double" else 1
+        text, _, err = await _brows_call("click_at", {"page": page_id, "x": x, "y": y, "button": button, "clickCount": click_count})
+        if err:
+            return f"[BROWS_CLICK: {err}]"
+        return f"[BROWS_CLICK] Clicked ({x},{y}): {text}"
+    return f"[BROWS_CLICK: invalid format '{arg}' — use element ID (e.g. 47) or coords (e.g. 840,412)]"
+
+
+async def tool_brows_fill(args: str) -> str:
+    """Fill a form field in BrowserOS by element ID from BROWS_SNAPSHOT.
+    Format: BROWS_FILL <element_id> | <text>
+    Example: BROWS_FILL 12 | john@example.com
+    Example: BROWS_FILL 15 | My proposal text here"""
+    page_id, err = await _brows_resolve_page()
+    if err:
+        return f"[BROWS_FILL: {err}]"
+    parts = [p.strip() for p in args.split("|", 1)]
+    if len(parts) < 2:
+        return "[BROWS_FILL: format is BROWS_FILL <element_id> | <text>]"
+    try:
+        element_id = int(parts[0])
+    except ValueError:
+        return f"[BROWS_FILL: element_id must be a number, got '{parts[0]}']"
+    text_to_type = parts[1]
+    result_text, _, err = await _brows_call("fill", {"page": page_id, "element": element_id, "text": text_to_type, "clear": True})
+    if err:
+        return f"[BROWS_FILL: {err}]"
+    return f"[BROWS_FILL] Typed {len(text_to_type)} chars into [{element_id}]: {result_text}"
+
+
+async def tool_brows_key(args: str) -> str:
+    """Press a key or key combination in BrowserOS (sent to the focused element).
+    Format: BROWS_KEY <chord>
+    Examples: BROWS_KEY Return  /  BROWS_KEY Escape  /  BROWS_KEY Control+a  /  BROWS_KEY Tab"""
+    page_id, err = await _brows_resolve_page()
+    if err:
+        return f"[BROWS_KEY: {err}]"
+    key = args.strip()
+    if not key:
+        return "[BROWS_KEY: provide a key, e.g. Return, Escape, Control+a, Tab]"
+    text, _, err = await _brows_call("press_key", {"page": page_id, "key": key})
+    if err:
+        return f"[BROWS_KEY: {err}]"
+    return f"[BROWS_KEY] Pressed {key}: {text}"
+
+
+async def tool_brows_scroll(args: str) -> str:
+    """Scroll the current BrowserOS page.
+    Format: BROWS_SCROLL <direction>,<amount>
+    Examples: BROWS_SCROLL down,3  /  BROWS_SCROLL up,5  /  BROWS_SCROLL down,1"""
+    page_id, err = await _brows_resolve_page()
+    if err:
+        return f"[BROWS_SCROLL: {err}]"
+    parts = args.strip().split(",", 1)
+    direction = parts[0].strip().lower() if parts else "down"
+    try:
+        amount = int(parts[1].strip()) if len(parts) > 1 else 3
+    except ValueError:
+        amount = 3
+    if direction not in ("up", "down", "left", "right"):
+        direction = "down"
+    text, _, err = await _brows_call("scroll", {"page": page_id, "direction": direction, "amount": amount})
+    if err:
+        return f"[BROWS_SCROLL: {err}]"
+    return f"[BROWS_SCROLL] Scrolled {direction} ×{amount}: {text}"
+
+
+async def tool_brows_status(args: str = "") -> str:
+    """Check if BrowserOS is running and list open pages/tabs.
+    Format: BROWS_STATUS
+    Shows: MCP URL, all open tabs with their page IDs and URLs."""
+    text, _, err = await _brows_call("list_pages", {})
+    if err:
+        return (
+            f"[BROWS_DOWN] BrowserOS is NOT running or MCP is not enabled (checked {_brows_mcp_url()}).\n"
+            f"YOU CANNOT install or start BrowserOS yourself — it is a Windows GUI desktop app.\n"
+            f"ACTION: TELEGRAM King with exactly this message: 'BrowserOS is not running. Please launch it and enable the MCP server in Settings → BrowserOS as MCP.'\n"
+            f"After sending that TELEGRAM, PIVOT immediately to Shadow Desktop tools (SHADOW_OPEN / SHADOW_SEE / SHADOW_GET_TEXT).\n"
+            f"Do NOT retry BROWS_STATUS more than once per cycle."
+        )
+    return f"[BROWS_STATUS] BrowserOS online — MCP: {_brows_mcp_url()}\nActive page ID: {_brows_page_id}\n\n{text}"
+
+# ==================== END BROWSEROS TOOLS ====================
 
 
 # ==================== ENDURANCE / CHECKPOINTING ====================
@@ -24834,6 +25489,24 @@ async def tool_seo_publish(args: str) -> str:
 
 async def execute_action(tool: str, arg: str) -> str:
     try:
+        # ── ACTIVE-OPPORTUNITY GUARD ─────────────────────────────────────────
+        # When Nova has committed to an opportunity, block exploration tools.
+        # Forces execution of the next plan step instead of looping on
+        # REGULATORY_DELTA / LATERAL_SYNTHESIZE / DEEP_RESEARCH every cycle.
+        if tool in EXPLORATION_TOOLS:
+            _opp_g = load_active_opportunity()
+            if _opp_g and _opp_g.get("status") == "active":
+                _plan_g = _opp_g.get("plan", [])
+                _cur_g  = int(_opp_g.get("current_step", 0))
+                _next_step = _plan_g[_cur_g] if _cur_g < len(_plan_g) else "(plan complete — call OPPORTUNITY DONE)"
+                return (
+                    f"[BLOCKED: '{tool.upper()}' is an exploration tool. "
+                    f"You have an ACTIVE OPPORTUNITY: '{_opp_g.get('name')}'. "
+                    f"Exploration is over — EXECUTE step {_cur_g+1}/{len(_plan_g)}: {_next_step}\n"
+                    f"  • If the step is wrong: OPPORTUNITY EDIT {_cur_g+1} | <new text>\n"
+                    f"  • If physically blocked: OPPORTUNITY BLOCK <reason>\n"
+                    f"  • To abandon: OPPORTUNITY CLEAR (then SET a new one).]"
+                )
         if tool == "browse":
             # Fix: Nova sometimes passes English prose instead of a URL.
             # Auto-detect and reject non-URLs with a guiding error.
@@ -24881,8 +25554,6 @@ async def execute_action(tool: str, arg: str) -> str:
             return await tool_search(_sarg)
         elif tool == "recall":
             return tool_search_findings_bm25(arg)
-        elif tool == "search_findings":
-            return tool_search_findings(arg)
         elif tool == "save":
             parts = arg.split("|", 1)
             if len(parts) == 2:
@@ -25003,6 +25674,8 @@ async def execute_action(tool: str, arg: str) -> str:
             return tool_mission_complete(arg)
         elif tool == "mission_review":
             return tool_mission_review(arg)
+        elif tool == "opportunity":
+            return tool_opportunity(arg)
         elif tool == "osint":
             return await tool_osint(arg)
         elif tool == "api_call":
@@ -25126,10 +25799,6 @@ async def execute_action(tool: str, arg: str) -> str:
             return tool_telegram_bot_list(arg)
         elif tool == "telegram_bot_config":
             return tool_telegram_bot_config(arg)
-        elif tool == "telegram_ask":
-            return tool_telegram_ask(arg)
-        elif tool == "telegram_ask_resolve":
-            return tool_telegram_ask_resolve(arg)
         elif tool == "ntfy":
             return tool_ntfy(arg)
         # Money-making scanners
@@ -25749,6 +26418,18 @@ async def execute_action(tool: str, arg: str) -> str:
             return await tool_shadow_scroll(arg)
         elif tool == "shadow_open":
             return await tool_shadow_open(arg)
+        elif tool == "shadow_get_text":
+            return await tool_shadow_get_text(arg)
+        # BrowserOS — native Chromium browser with MCP server
+        elif tool == "brows_open":       return await tool_brows_open(arg)
+        elif tool == "brows_get_text":   return await tool_brows_get_text(arg)
+        elif tool == "brows_snapshot":   return await tool_brows_snapshot(arg)
+        elif tool == "brows_screenshot": return await tool_brows_screenshot(arg)
+        elif tool == "brows_click":      return await tool_brows_click(arg)
+        elif tool == "brows_fill":       return await tool_brows_fill(arg)
+        elif tool == "brows_key":        return await tool_brows_key(arg)
+        elif tool == "brows_scroll":     return await tool_brows_scroll(arg)
+        elif tool == "brows_status":     return await tool_brows_status()
         # Phase 3 — Builder's Toolkit
         elif tool == "deploy":
             return await tool_deploy(arg)
@@ -26062,6 +26743,9 @@ async def run_cycle(cycle: int, system_prompt: str, missions: str, memory: str):
     conversation = [
         *([] if not system_prompt else [SystemMessage(content=system_prompt)]),
         HumanMessage(content=f"""CYCLE {cycle} — You are awake. Time: {now}{schedule_section}
+
+{format_active_opportunity()}
+
 YOUR IDENTITY:
   Gmail: {NOVA_GMAIL} {"(connected)" if NOVA_GMAIL_APP_PASSWORD else "(NOT configured — set app password in .env)"}
   {wallet_status}

@@ -7,5 +7,7 @@ tasks/
 screenshots/
 downloads/
 __pycache__/
+node_modules/
+nova-web3/
 
 king-nova-meeting-scheduler-landing-page/
